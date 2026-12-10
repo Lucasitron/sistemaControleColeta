@@ -1108,7 +1108,11 @@ document.querySelector('#btnRecoverPolls').addEventListener('click', async (e) =
             const pagos = Array.isArray(res.details)
                 ? res.details.filter(item => item.status === 'pago').length
                 : 0;
-            showToast(`Conversas lidas: ${res.checked || 0}. Valores lançados como pago: ${pagos}. Outras opções registradas: ${Math.max(0, (res.processed || 0) - pagos)}.${falhas ? ` Falhas: ${falhas} (veja os logs do bot).` : ''}`);
+            const semVoto = (res.polls || 0) > 0 && (res.votes || 0) === 0;
+            const aviso = semVoto
+                ? ' As enquetes foram encontradas, mas o WhatsApp não devolveu os votos — veja os logs do bot.'
+                : '';
+            showToast(`Conversas lidas: ${res.checked || 0}. Enquetes: ${res.polls || 0}. Votos lidos: ${res.votes || 0}. Lançados como pago: ${pagos}.${falhas ? ` Falhas: ${falhas} (veja os logs do bot).` : ''}${aviso}`);
             refreshDashboard();
         });
     } catch(err) {

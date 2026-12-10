@@ -137,7 +137,7 @@ status
 - `POST /api/bot/campaign` — iniciar campanha de coleta
 - `POST /api/bot/report` — enviar relatório financeiro
 - `POST /api/bot/sync-polls` — sincronizar enquetes abertas manualmente
-- `POST /api/bot/recover-polls` — ler o voto já marcado nas enquetes de cobrança e lançar o valor como pago, sem enviar mensagens
+- `POST /api/bot/recover-polls` — ler o voto já marcado nas enquetes de cobrança (por conversa e por enquete rastreada no banco) e lançar o valor como pago, sem enviar mensagens
 - `POST /api/bot/clear-session` — limpar sessão do WhatsApp
 
 ## Licença

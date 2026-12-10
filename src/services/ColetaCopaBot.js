@@ -945,24 +945,110 @@ class ColetaCopaBot {
     }
 
     _pollMonthFromTitle(title) {
-        const match = String(title || '').match(/#coleta-(\d{4}-\d{2})/i);
-        return match ? match[1] : null;
+        const texto = String(title || '');
+        const assinatura = texto.match(/#coleta-(\d{4})-(\d{2})/i);
+        if (assinatura) return `${assinatura[1]}-${assinatura[2]}`;
+
+        const iso = texto.match(/(\d{4})-(\d{2})/);
+        if (iso) return `${iso[1]}-${iso[2]}`;
+
+        // Enquetes antigas usavam o rotulo do mes ("COBRANCA novembro de 2026 - Nome").
+        const meses = {
+            janeiro: '01', fevereiro: '02', marco: '03', abril: '04',
+            maio: '05', junho: '06', julho: '07', agosto: '08',
+            setembro: '09', outubro: '10', novembro: '11', dezembro: '12'
+        };
+        const normalizado = commandService.normalize(texto);
+        const porNome = normalizado.match(/\b(janeiro|fevereiro|marco|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro)\b(?:\s+de)?\s+(\d{4})/);
+        if (porNome) return `${porNome[2]}-${meses[porNome[1]]}`;
+
+        return null;
+    }
+
+    /**
+     * Identifica enquetes de cobranca do bot. Antigas nao tinham `fromMe`
+     * confiavel em algumas versoes, por isso o titulo "COBRANCA" e a
+     * assinatura `#coleta` tambem sao aceitos.
+     */
+    _isChargePoll(message) {
+        if (!message || message.type !== 'poll_creation') return false;
+        const title = this._pollTitleOf(message);
+        if (!title) return false;
+        if (this._pollKindFromTitle(title) !== 'charge_value') return false;
+        const normalized = commandService.normalize(title);
+        if (normalized.includes('cobranca')) return true;
+        if (/#coleta-\d{4}-\d{2}/i.test(title)) return true;
+        return Boolean(message.fromMe);
+    }
+
+    /**
+     * Resolve a conversa privada do participante. O WhatsApp atual pode
+     * identificar contatos por LID (`@lid`) em vez do numero (`@c.us`);
+     * por isso tentamos o ID retornado por `getNumberId` antes do numero puro.
+     */
+    async _getChatForParticipant(participant) {
+        const digitos = String(participant?.whatsappNumber || '').replace(/\D/g, '');
+        if (!digitos) throw new Error('Participante sem numero de WhatsApp.');
+
+        const candidatos = [];
+        const adicionar = id => {
+            const valor = typeof id === 'string' ? id : (id?._serialized || id?.$1);
+            if (valor && !candidatos.includes(valor)) candidatos.push(valor);
+        };
+
+        try {
+            const wid = await this.client.getNumberId(digitos);
+            adicionar(wid);
+        } catch (error) {
+            console.log(`[BOT] getNumberId falhou para ${digitos}: ${error.message}`);
+        }
+        adicionar(this.normalizarDestinoWhatsapp(participant.whatsappNumber));
+        // Variante brasileira: numero com/sem o nono digito.
+        if (digitos.length === 13 && digitos.startsWith('55')) {
+            adicionar(`${digitos.slice(0, 4)}${digitos.slice(5)}@c.us`);
+        } else if (digitos.length === 12 && digitos.startsWith('55')) {
+            adicionar(`${digitos.slice(0, 4)}9${digitos.slice(4)}@c.us`);
+        }
+
+        for (const candidato of candidatos) {
+            try {
+                return await this._getChatByIdSafe(candidato, 1);
+            } catch (_) {
+                // Tenta o proximo formato.
+            }
+        }
+
+        // Ultimo recurso: procurar entre os chats carregados pelo numero ou nome.
+        const nomeNormalizado = commandService.normalize(participant.name || '');
+        const chats = await this.client.getChats();
+        const encontrado = chats.find(chat => {
+            const id = this._extractChatId(chat) || '';
+            const idDigitos = id.replace(/\D/g, '');
+            if (idDigitos && (idDigitos.endsWith(digitos) || digitos.endsWith(idDigitos))) return true;
+            if (!nomeNormalizado) return false;
+            const chatNome = commandService.normalize(this._extractChatName(chat) || '');
+            return chatNome && chatNome === nomeNormalizado;
+        });
+        if (encontrado) return encontrado;
+
+        throw new Error(`Conversa nao encontrada no WhatsApp para ${participant.name} (${participant.whatsappNumber}).`);
     }
 
     /**
      * Recupera os votos das enquetes de cobranca direto do WhatsApp.
      * Para cada participante, le a conversa privada, localiza a enquete de
-     * cobranca mais recente ainda aberta, registra o ID em `poll_tracking`,
+     * cobranca mais recente que tenha voto, registra o ID em `poll_tracking`,
      * le o voto e lanca o valor ja marcado como pago. Nao envia mensagens e
      * nao abre o fluxo de confirmacao. Enquetes ja processadas sao ignoradas.
      */
-    async recuperarEnquetesEnviadas({ monthYear } = {}) {
+    async recuperarEnquetesEnviadas({ monthYear, limit } = {}) {
         if (!this.isReady) {
             throw new Error('WhatsApp ainda nao esta pronto. Inicie e autentique o bot primeiro.');
         }
         const mesAtual = /^\d{4}-\d{2}$/.test(String(monthYear || ''))
             ? String(monthYear)
             : new Date().toISOString().slice(0, 7);
+        const fetchLimit = Math.min(Math.max(Number(limit) || 300, 60), 1000);
 
         const participants = (await db.getParticipants())
             .filter(participant => participant.whatsappNumber);
@@ -971,17 +1057,20 @@ class ColetaCopaBot {
         let checked = 0;
         let recovered = 0;
         let processed = 0;
+        let pollsRead = 0;
+        let votesRead = 0;
+        const processedMessageIds = new Set();
+        const participantsWithVote = new Set();
 
         for (const participant of participants) {
             const number = String(participant.whatsappNumber).replace(/\D/g, '');
-            const chatId = this.normalizarDestinoWhatsapp(participant.whatsappNumber);
             try {
-                const chat = await this._getChatByIdSafe(chatId, 2);
+                const chat = await this._getChatForParticipant(participant);
+                const chatId = this._extractChatId(chat) || this.normalizarDestinoWhatsapp(participant.whatsappNumber);
                 checked++;
-                const fetched = await chat.fetchMessages({ limit: 60 });
+                const fetched = await chat.fetchMessages({ limit: fetchLimit });
                 const polls = fetched
-                    .filter(message => message && message.type === 'poll_creation' && message.fromMe)
-                    .filter(message => this._pollKindFromTitle(this._pollTitleOf(message)) === 'charge_value')
+                    .filter(message => this._isChargePoll(message))
                     .sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0));
                 if (!polls.length) {
                     details.push({ participant: participant.name, status: 'sem_enquete' });
@@ -992,38 +1081,38 @@ class ColetaCopaBot {
                 let newest = null;
                 let selected = null;
                 let selectedVotes = [];
-                let openCount = 0;
+                const pollsInfo = [];
                 for (const poll of polls) {
                     const messageId = this._messageId(poll);
-                    if (!messageId) continue;
-                    const existing = await db.getPollTrackingByMessageId(messageId);
-                    if (existing && existing.status !== 'open') continue;
-                    openCount++;
-                    if (!newest) newest = { poll, messageId };
+                    if (!messageId || processedMessageIds.has(messageId)) continue;
+                    pollsRead++;
                     const title = this._pollTitleOf(poll);
                     const probe = {
                         id: messageId,
                         messageId,
-                        kind: this._pollKindFromTitle(title),
+                        kind: 'charge_value',
                         pollOptions: poll.pollOptions,
                         amount: null,
                         status: 'open'
                     };
                     const votes = await this._getPollVotes(probe);
+                    pollsInfo.push({ title, messageId, votes: votes.length });
+                    if (!newest) newest = { poll, messageId };
                     if (votes.length) {
                         selected = { poll, messageId };
                         selectedVotes = votes;
                         break;
                     }
                 }
+                votesRead += selectedVotes.length;
+
                 const target = selected || newest;
                 if (!target) {
-                    details.push({ participant: participant.name, status: openCount ? 'sem_id' : 'ja_processado' });
+                    details.push({ participant: participant.name, status: 'sem_id_enquete', polls: pollsInfo });
                     continue;
                 }
 
                 const title = this._pollTitleOf(target.poll);
-                const kind = this._pollKindFromTitle(title);
                 const pollMonth = this._pollMonthFromTitle(title) || mesAtual;
                 let record = await db.getPollTrackingByMessageId(target.messageId);
                 if (!record) {
@@ -1033,7 +1122,7 @@ class ColetaCopaBot {
                         participantId: participant.id,
                         participantNumber: number,
                         monthYear: pollMonth,
-                        kind,
+                        kind: 'charge_value',
                         flowKey: `recover:${participant.id}:${pollMonth}:${Date.now()}`,
                         status: 'open'
                     });
@@ -1041,31 +1130,31 @@ class ColetaCopaBot {
                 }
 
                 if (!selectedVotes.length) {
-                    details.push({ participant: participant.name, status: 'sem_voto', poll: title });
+                    details.push({ participant: participant.name, status: 'sem_voto', poll: title, polls: pollsInfo });
                     await new Promise(resolve => setTimeout(resolve, 300));
                     continue;
                 }
 
-                if (record.status !== 'open') {
-                    details.push({ participant: participant.name, status: record.status, poll: title });
+                if (record.status && record.status !== 'open') {
+                    processedMessageIds.add(target.messageId);
+                    participantsWithVote.add(participant.id);
+                    details.push({ participant: participant.name, status: 'ja_processado', poll: title });
                     await new Promise(resolve => setTimeout(resolve, 300));
                     continue;
                 }
 
-                const vote = selectedVotes.slice().reverse().find(item => {
-                    const voter = this._voterDigits(item);
-                    return voter && (voter.endsWith(number) || number.endsWith(voter));
-                }) || selectedVotes[selectedVotes.length - 1];
-
-                const options = this._resolverOpcoesDoVoto(vote, record);
+                const vote = this._escolherVotoDoParticipante(selectedVotes, number);
+                const options = this._resolverOpcoesDoVoto(vote, { ...record, pollOptions: target.poll.pollOptions });
                 if (!options.length) {
                     details.push({ participant: participant.name, status: 'voto_sem_opcao', poll: title });
                     await new Promise(resolve => setTimeout(resolve, 300));
                     continue;
                 }
 
-                const applied = await this._registrarVotoRecuperado(record, options[0], vote);
+                const applied = await this._registrarVotoRecuperado(record, options[0], vote, pollMonth);
                 processed++;
+                processedMessageIds.add(target.messageId);
+                participantsWithVote.add(participant.id);
                 details.push({
                     participant: participant.name,
                     status: applied.status,
@@ -1080,8 +1169,91 @@ class ColetaCopaBot {
             await new Promise(resolve => setTimeout(resolve, 400));
         }
 
-        this.log(`Recuperacao de enquetes: ${checked} conversa(s) lida(s), ${recovered} enquete(s) rastreada(s), ${processed} voto(s) recuperado(s).`);
-        return { checked, recovered, processed, details, errors };
+        // Fase 2: enquetes ja rastreadas no banco. Cobre os casos em que a
+        // conversa nao foi encontrada ou a enquete esta fora das ultimas
+        // mensagens carregadas. Nao sobrescreve quem ja teve um voto aplicado.
+        let tracked = [];
+        try {
+            tracked = (await db.getOpenPolls(3650)).filter(row =>
+                row.kind === 'charge_value'
+                && row.status === 'open'
+                && row.messageId
+                && !String(row.messageId).startsWith('manual:')
+                && !processedMessageIds.has(row.messageId)
+            );
+        } catch (error) {
+            errors.push({ participant: 'poll_tracking', error: `Falha ao listar enquetes abertas: ${error?.message || error}` });
+        }
+
+        for (const row of tracked) {
+            const participant = participants.find(p => Number(p.id) === Number(row.participantId))
+                || participants.find(p => String(p.whatsappNumber || '').replace(/\D/g, '') === String(row.participantNumber || '').replace(/\D/g, ''));
+            if (!participant || participantsWithVote.has(participant.id)) continue;
+            try {
+                const pollMessage = await this._fetchPollMessage(row.messageId);
+                const probe = { ...row, pollOptions: pollMessage?.pollOptions };
+                const votes = await this._getPollVotes(probe);
+                pollsRead++;
+                if (!votes.length) {
+                    details.push({ participant: participant.name, status: 'sem_voto', poll: 'poll_tracking', messageId: row.messageId });
+                    continue;
+                }
+                votesRead += votes.length;
+                const number = String(participant.whatsappNumber || '').replace(/\D/g, '');
+                const vote = this._escolherVotoDoParticipante(votes, number);
+                const options = this._resolverOpcoesDoVoto(vote, probe);
+                if (!options.length) {
+                    details.push({ participant: participant.name, status: 'voto_sem_opcao', poll: 'poll_tracking', messageId: row.messageId });
+                    continue;
+                }
+                const applied = await this._registrarVotoRecuperado(row, options[0], vote, row.monthYear);
+                processed++;
+                processedMessageIds.add(row.messageId);
+                participantsWithVote.add(participant.id);
+                details.push({
+                    participant: participant.name,
+                    status: applied.status,
+                    poll: 'poll_tracking',
+                    option: options[0],
+                    amount: applied.amount
+                });
+            } catch (error) {
+                errors.push({ participant: participant.name, error: error?.message || String(error) });
+            }
+            await new Promise(resolve => setTimeout(resolve, 200));
+        }
+
+        this.log(`Recuperacao: ${checked} conversa(s), ${pollsRead} enquete(s) de cobranca, ${votesRead} voto(s) lido(s), ${processed} aplicado(s).`);
+        if (!votesRead && pollsRead) {
+            this.log('As enquetes foram encontradas, mas nenhum voto foi lido. Se os participantes ja votaram, reinicie a sessao do WhatsApp (logout/login) para recarregar os votos.', 'warn');
+        }
+        const resolvidos = new Set(
+            details
+                .filter(item => ['pago', 'justificado', 'sem_valor', 'ja_pago'].includes(item.status))
+                .map(item => item.participant)
+        );
+        const errorsFinais = errors.filter(item => !resolvidos.has(item.participant));
+        return { checked, recovered, processed, polls: pollsRead, votes: votesRead, details, errors: errorsFinais };
+    }
+
+    /**
+     * Escolhe o voto do participante. O `voter` pode vir como numero,
+     * `@c.us` ou `@lid`; se nenhum bater, usa o voto mais recente (em uma
+     * conversa privada, so o participante vota).
+     */
+    _escolherVotoDoParticipante(votes, number) {
+        const digitos = String(number || '').replace(/\D/g, '');
+        const reversed = votes.slice().reverse();
+        if (digitos) {
+            const porNumero = reversed.find(vote => {
+                const voter = this._voterDigits(vote);
+                if (voter && (voter.endsWith(digitos) || digitos.endsWith(voter))) return true;
+                const voterDigits = String(vote.voter || '').replace(/\D/g, '');
+                return voterDigits && (voterDigits.endsWith(digitos) || digitos.endsWith(voterDigits));
+            });
+            if (porNumero) return porNumero;
+        }
+        return reversed[0];
     }
 
     /**
@@ -1089,12 +1261,12 @@ class ColetaCopaBot {
      * pago (ou justificado) sem enviar mensagens e sem abrir o fluxo de
      * confirmacao. Opcoes sem valor numerico ficam aguardando conferencia.
      */
-    async _registrarVotoRecuperado(record, option, vote) {
+    async _registrarVotoRecuperado(record, option, vote, monthYearOverride = null) {
         const participant = record.participantId
             ? await db.getParticipant(record.participantId)
             : (record.participantNumber ? await db.findParticipantByWhatsapp(record.participantNumber) : null);
         const normalized = commandService.normalize(option);
-        const monthYear = record.monthYear;
+        const monthYear = monthYearOverride || record.monthYear;
         const selected = String(option || '').trim();
 
         if (normalized.includes('justificar')) {
@@ -1158,7 +1330,7 @@ class ColetaCopaBot {
         }
 
         const reference = `recover:${participant.id}:${monthYear}`;
-        const paidAt = this._dataPagamentoRecuperado(record, vote);
+        const paidAt = this._dataPagamentoRecuperado(record, vote, monthYear);
         const existing = await db.getPaymentByReference(reference);
         if (existing) {
             if (Number(existing.amount) !== Number(amount)) {
@@ -1200,19 +1372,20 @@ class ColetaCopaBot {
         return { status: 'pago', amount };
     }
 
-    _dataPagamentoRecuperado(record, vote) {
+    _dataPagamentoRecuperado(record, vote, monthYearOverride = null) {
+        const mes = monthYearOverride || record.monthYear;
         const timestamp = Number(vote?.interractedAtTs || 0);
         if (timestamp > 0) {
             const date = new Date(timestamp);
-            if (!Number.isNaN(date.getTime()) && date.toISOString().slice(0, 7) === record.monthYear) {
+            if (!Number.isNaN(date.getTime()) && date.toISOString().slice(0, 7) === mes) {
                 return date.toISOString();
             }
         }
         const now = new Date();
-        if (record.monthYear === now.toISOString().slice(0, 7)) {
+        if (mes === now.toISOString().slice(0, 7)) {
             return now.toISOString();
         }
-        return `${record.monthYear}-15T12:00:00.000Z`;
+        return `${mes}-15T12:00:00.000Z`;
     }
 
     _privateChatId(record) {
@@ -1470,6 +1643,19 @@ class ColetaCopaBot {
     }
 
     /**
+     * Busca a mensagem da enquete no WhatsApp para obter as opcoes reais.
+     * Ajuda o fallback de leitura a traduzir o indice votado no texto certo.
+     */
+    async _fetchPollMessage(messageId) {
+        if (!messageId || !this.client?.getMessageById) return null;
+        try {
+            return await this.client.getMessageById(messageId);
+        } catch (_) {
+            return null;
+        }
+    }
+
+    /**
      * Le os votos de uma enquete. Tenta primeiro a API oficial da biblioteca
      * e, se ela falhar ou vier vazia, consulta diretamente a tabela de votos
      * do WhatsApp dentro da pagina.
@@ -1493,30 +1679,95 @@ class ColetaCopaBot {
         let raw = null;
         try {
             raw = await this.client.pupPage.evaluate(async (messageId) => {
+                const serializeKey = (key) => {
+                    if (!key) return null;
+                    if (typeof key === 'string') return key;
+                    if (key._serialized || key.$1) return key._serialized || key.$1;
+                    try {
+                        const value = key.toString();
+                        return value && value !== '[object Object]' ? value : null;
+                    } catch (_) {
+                        return null;
+                    }
+                };
+
+                const normalizar = (rows) => rows.map(row => {
+                    let localIds = [];
+                    const ids = row.selectedOptionLocalIds;
+                    if (ids) {
+                        try {
+                            localIds = Array.from(new Uint8Array(ids));
+                        } catch (_) {
+                            try {
+                                localIds = Array.from(ids);
+                            } catch (_) {
+                                localIds = [];
+                            }
+                        }
+                    }
+                    return {
+                        voter: serializeKey(row.sender) || serializeKey(row.author) || '',
+                        selectedOptionLocalIds: localIds
+                    };
+                });
+
+                let keyString = messageId;
                 try {
                     const MsgKey = window.require('WAWebMsgKey');
                     const msgKey = MsgKey.fromString(messageId);
-                    if (!msgKey || typeof msgKey.toString !== 'function') return null;
+                    const str = msgKey && typeof msgKey.toString === 'function' ? msgKey.toString() : null;
+                    if (str && str !== '[object Object]') keyString = str;
+                } catch (_) {
+                    // Usa o proprio ID serializado.
+                }
 
-                    const candidates = ['WAWebPollsVotesSchema', 'WAWebPollVotesSchema'];
-                    for (const name of candidates) {
+                const modulos = [
+                    'WAWebPollsVotesSchema',
+                    'WAWebPollVotesSchema',
+                    'WAWebPollVoteSchema',
+                    'WAWebPollsVoteSchema',
+                    'WAWebPollVotesTable',
+                    'WAWebPollVoteTable'
+                ];
+
+                for (const nome of modulos) {
+                    let table = null;
+                    try {
+                        const mod = window.require(nome);
+                        table = typeof mod?.getTable === 'function' ? mod.getTable() : mod;
+                    } catch (_) {
+                        continue;
+                    }
+                    if (!table) continue;
+
+                    let rows = null;
+                    // 1) Consulta pelo indice oficial.
+                    if (typeof table.equals === 'function') {
                         try {
-                            const mod = window.require(name);
-                            const table = typeof mod?.getTable === 'function' ? mod.getTable() : mod;
-                            if (!table || typeof table.equals !== 'function') continue;
-                            const rows = await table.equals(['parentMsgKey'], msgKey.toString());
-                            return rows.map(row => ({
-                                voter: row.sender?._serialized || row.sender?.toString?.() || '',
-                                selectedOptionLocalIds: Array.from(new Uint8Array(row.selectedOptionLocalIds || []))
-                            }));
+                            rows = await table.equals(['parentMsgKey'], keyString);
                         } catch (_) {
-                            // Tenta o proximo nome de modulo.
+                            rows = null;
                         }
                     }
-                    return null;
-                } catch (_) {
-                    return null;
+                    // 2) Se o indice nao existir (ou a chave mudou de formato),
+                    //    varre a tabela comparando a chave serializada.
+                    if ((!Array.isArray(rows) || !rows.length) && typeof table.getModelsArray === 'function') {
+                        try {
+                            const todos = table.getModelsArray() || [];
+                            rows = todos.filter(row => {
+                                const pk = serializeKey(row.parentMsgKey);
+                                if (!pk) return false;
+                                return pk === messageId || pk === keyString;
+                            });
+                        } catch (_) {
+                            // Ignora e tenta o proximo modulo.
+                        }
+                    }
+                    if (Array.isArray(rows)) {
+                        return normalizar(rows);
+                    }
                 }
+                return null;
             }, messageId);
         } catch (error) {
             this.log(`Fallback de leitura da enquete ${record.id} falhou: ${error?.message || error}`, 'warn');
