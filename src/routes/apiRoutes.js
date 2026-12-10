@@ -40,6 +40,7 @@ router.post('/bot/charge', asyncHandler(botController.sendIndividualCharge));
 router.post('/bot/campaign', asyncHandler(botController.startCampaign));
 router.post('/bot/report', asyncHandler(botController.sendReport));
 router.post('/bot/sync-polls', asyncHandler(botController.syncPolls));
+router.post('/bot/recover-polls', asyncHandler(botController.recoverPolls));
 router.post('/bot/clear-session', asyncHandler(botController.clearSession));
 
 router.get('/reminders', asyncHandler(reminderController.listReminders));

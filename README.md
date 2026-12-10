@@ -5,7 +5,7 @@ Painel web para gerenciar a contribuição da copa do FabLab. Controla participa
 ## Funcionalidades
 
 - **Gestão de participantes** — cadastro, edição e categorização (professores, bolsistas, usuários frequentes)
-- **Cobrança individual via WhatsApp** — mensagem personalizada com valor devido, chave PIX e código copia e cola enviados em mensagens separadas, seguidas da **enquete de valores** (valor, outro valor/insumos ou justificar ausência)
+- **Cobrança individual via WhatsApp** — mensagem personalizada com valor devido, chave PIX e código copia e cola enviados em mensagens separadas, seguidas da **enquete de valores** (valor, outro valor/insumos ou justificar ausência). A cobrança leva a assinatura `#coleta-AAAA-MM`
 - **Confirmação de pagamento em duas enquetes** — o bot pergunta se o pagamento foi realizado e qual valor foi pago antes de marcar como pago
 - **Justificativa de ausência** — ao escolher "Justificar ausência" no privado, o bot pergunta e armazena o motivo
 - **Lista de arrecadação editável** — marque pago, justifique ou volte para pendente manualmente pela interface
@@ -137,6 +137,7 @@ status
 - `POST /api/bot/campaign` — iniciar campanha de coleta
 - `POST /api/bot/report` — enviar relatório financeiro
 - `POST /api/bot/sync-polls` — sincronizar enquetes abertas manualmente
+- `POST /api/bot/recover-polls` — localizar enquetes já enviadas no WhatsApp e registrar o voto mais recente de cada participante
 - `POST /api/bot/clear-session` — limpar sessão do WhatsApp
 
 ## Licença

@@ -1096,6 +1096,23 @@ document.querySelector('#btnSyncPolls').addEventListener('click', async (e) => {
     }
 });
 
+document.querySelector('#btnRecoverPolls').addEventListener('click', async (e) => {
+    try {
+        await withLoading(e.currentTarget, 'Recuperando...', async () => {
+            const res = await api('/api/bot/recover-polls', {
+                method: 'POST',
+                body: JSON.stringify({ month: state.currentMonth })
+            });
+            const falhas = Array.isArray(res.errors) ? res.errors.length : 0;
+            console.log('[Recuperar enquetes]', res);
+            showToast(`Conversas lidas: ${res.checked || 0}. Enquetes rastreadas: ${res.recovered || 0}. Votos processados: ${res.processed || 0}.${falhas ? ` Falhas: ${falhas} (veja os logs do bot).` : ''}`);
+            refreshDashboard();
+        });
+    } catch(err) {
+        showToast(err.message);
+    }
+});
+
 elements.settingsForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     const payload = readSettingsPayload();

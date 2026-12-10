@@ -101,6 +101,17 @@ async function syncPolls(request, response) {
     }
 }
 
+async function recoverPolls(request, response) {
+    console.log('[CONTROLLER] POST /bot/recover-polls mes:', request.body?.month);
+    try {
+        const result = await botService.recoverPolls(request.body?.month);
+        response.json(result);
+    } catch (error) {
+        console.error('[CONTROLLER] Erro em recoverPolls:', error.message);
+        throw error;
+    }
+}
+
 async function clearSession(request, response) {
     console.log('[CONTROLLER] POST /bot/clear-session');
     try {
@@ -122,5 +133,6 @@ module.exports = {
     startCampaign,
     sendReport,
     syncPolls,
+    recoverPolls,
     clearSession
 };

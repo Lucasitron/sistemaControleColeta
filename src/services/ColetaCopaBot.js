@@ -921,6 +921,163 @@ class ColetaCopaBot {
         return opcoes.slice(0, 12);
     }
 
+    /**
+     * Assinatura das cobrancas. Ajuda a reconhecer as enquetes ja enviadas
+     * quando o ID da mensagem nao foi registrado (ex.: antes da correcao do
+     * whatsapp-web.js). Formato: #coleta-AAAA-MM.
+     */
+    _chargeSignature(monthYear) {
+        const mes = /^\d{4}-\d{2}$/.test(String(monthYear || ''))
+            ? String(monthYear)
+            : new Date().toISOString().slice(0, 7);
+        return `#coleta-${mes}`;
+    }
+
+    _pollTitleOf(message) {
+        return String(message?.pollName || message?.body || '').trim();
+    }
+
+    _pollKindFromTitle(title) {
+        const normalized = commandService.normalize(title);
+        if (normalized.includes('pagamento realizado')) return 'payment_confirmed';
+        if (normalized.includes('qual valor')) return 'payment_amount';
+        return 'charge_value';
+    }
+
+    _pollMonthFromTitle(title) {
+        const match = String(title || '').match(/#coleta-(\d{4}-\d{2})/i);
+        return match ? match[1] : null;
+    }
+
+    /**
+     * Recupera enquetes ja enviadas antes do rastreamento funcionar.
+     * Para cada participante, le a conversa privada, localiza a ultima
+     * enquete enviada pelo bot, registra o ID em `poll_tracking` e processa
+     * o voto mais recente. Enquetes antigas sem assinatura tambem sao aceitas
+     * (o titulo "COBRANCA ..." e reconhecido).
+     */
+    async recuperarEnquetesEnviadas({ monthYear } = {}) {
+        if (!this.isReady) {
+            throw new Error('WhatsApp ainda nao esta pronto. Inicie e autentique o bot primeiro.');
+        }
+        const mesAtual = /^\d{4}-\d{2}$/.test(String(monthYear || ''))
+            ? String(monthYear)
+            : new Date().toISOString().slice(0, 7);
+
+        const participants = (await db.getParticipants())
+            .filter(participant => participant.whatsappNumber);
+        const details = [];
+        const errors = [];
+        let checked = 0;
+        let recovered = 0;
+        let processed = 0;
+
+        for (const participant of participants) {
+            const number = String(participant.whatsappNumber).replace(/\D/g, '');
+            const chatId = this.normalizarDestinoWhatsapp(participant.whatsappNumber);
+            try {
+                const chat = await this._getChatByIdSafe(chatId, 2);
+                checked++;
+                const fetched = await chat.fetchMessages({ limit: 60 });
+                const polls = fetched
+                    .filter(message => message && message.type === 'poll_creation' && message.fromMe)
+                    .sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0));
+                if (!polls.length) {
+                    details.push({ participant: participant.name, status: 'sem_enquete' });
+                    await new Promise(resolve => setTimeout(resolve, 300));
+                    continue;
+                }
+
+                let newest = null;
+                let selected = null;
+                let selectedVotes = [];
+                for (const poll of polls) {
+                    const messageId = this._messageId(poll);
+                    if (!messageId) continue;
+                    if (!newest) newest = { poll, messageId };
+                    const title = this._pollTitleOf(poll);
+                    const probe = {
+                        id: messageId,
+                        messageId,
+                        kind: this._pollKindFromTitle(title),
+                        pollOptions: poll.pollOptions,
+                        amount: null,
+                        status: 'open'
+                    };
+                    const votes = await this._getPollVotes(probe);
+                    if (votes.length) {
+                        selected = { poll, messageId };
+                        selectedVotes = votes;
+                        break;
+                    }
+                }
+                const target = selected || newest;
+                if (!target) {
+                    details.push({ participant: participant.name, status: 'sem_id' });
+                    continue;
+                }
+
+                const title = this._pollTitleOf(target.poll);
+                const kind = this._pollKindFromTitle(title);
+                const pollMonth = this._pollMonthFromTitle(title) || mesAtual;
+                let record = await db.getPollTrackingByMessageId(target.messageId);
+                if (!record) {
+                    record = await db.createPollTracking({
+                        messageId: target.messageId,
+                        chatId,
+                        participantId: participant.id,
+                        participantNumber: number,
+                        monthYear: pollMonth,
+                        kind,
+                        flowKey: `recover:${participant.id}:${pollMonth}:${Date.now()}`,
+                        status: 'open'
+                    });
+                    recovered++;
+                }
+
+                if (!selectedVotes.length) {
+                    details.push({ participant: participant.name, status: 'sem_voto', poll: title });
+                    await new Promise(resolve => setTimeout(resolve, 300));
+                    continue;
+                }
+
+                if (record.status !== 'open') {
+                    details.push({ participant: participant.name, status: record.status, poll: title });
+                    await new Promise(resolve => setTimeout(resolve, 300));
+                    continue;
+                }
+
+                const vote = selectedVotes.slice().reverse().find(item => {
+                    const voter = this._voterDigits(item);
+                    return voter && (voter.endsWith(number) || number.endsWith(voter));
+                }) || selectedVotes[selectedVotes.length - 1];
+
+                const options = this._resolverOpcoesDoVoto(vote, record);
+                if (!options.length) {
+                    details.push({ participant: participant.name, status: 'voto_sem_opcao', poll: title });
+                    await new Promise(resolve => setTimeout(resolve, 300));
+                    continue;
+                }
+
+                await this._processPollVote(record, options);
+                processed++;
+                details.push({
+                    participant: participant.name,
+                    status: 'processado',
+                    poll: title,
+                    option: options[0]
+                });
+            } catch (error) {
+                errors.push({ participant: participant.name, error: error?.message || String(error) });
+                this.log(`Falha ao recuperar enquetes de ${participant.name}: ${error?.message || error}`, 'warn');
+            }
+            await new Promise(resolve => setTimeout(resolve, 400));
+        }
+
+        this.log(`Recuperacao de enquetes: ${checked} conversa(s) lida(s), ${recovered} enquete(s) rastreada(s), ${processed} voto(s) processado(s).`);
+        return { checked, recovered, processed, details, errors };
+    }
+
     _privateChatId(record) {
         if (record?.chatId) return record.chatId;
         if (record?.participantNumber) {
@@ -980,8 +1137,15 @@ class ColetaCopaBot {
         const nome = String(name || 'tudo bem?').trim();
         const valor = Number(amountDue || 0);
         const valorTexto = valor > 0 ? this.formatarValor(valor) : 'sua contribuicao pendente';
-        const mes = monthLabel || monthYear || new Date().toISOString().slice(0, 7);
-        const texto = message || `Ola, ${nome}! Passando para lembrar da contribuicao da coleta FabLab deste mes (${mes}).\n\nValor de referencia: ${valorTexto}.\n\nDepois de pagar, marque na enquete abaixo o valor que voce contribuiu. Se contribuiu com insumos ou valor diferente, escolha "Outro valor / insumos". Se nao puder contribuir este mes, escolha "Justificar ausencia" e informe o motivo.`;
+        const mesRef = /^\d{4}-\d{2}$/.test(String(monthYear || ''))
+            ? String(monthYear)
+            : new Date().toISOString().slice(0, 7);
+        const mes = monthLabel || monthYear || mesRef;
+        const assinatura = this._chargeSignature(mesRef);
+        const textoBase = message || `Ola, ${nome}! Passando para lembrar da contribuicao da coleta FabLab deste mes (${mes}).\n\nValor de referencia: ${valorTexto}.\n\nDepois de pagar, marque na enquete abaixo o valor que voce contribuiu. Se contribuiu com insumos ou valor diferente, escolha "Outro valor / insumos". Se nao puder contribuir este mes, escolha "Justificar ausencia" e informe o motivo.`;
+        const texto = textoBase.includes(assinatura)
+            ? textoBase
+            : `${textoBase}\n\n_${assinatura}_`;
 
         console.log(`[BOT] Enviando mensagem para ${destino}...`);
         await this._send(destino, texto);
@@ -996,7 +1160,7 @@ class ColetaCopaBot {
         }
 
         const opcoes = this._montarOpcoesCobranca();
-        const titulo = `COBRANCA ${mes} - ${nome}`.slice(0, 200);
+        const titulo = `COBRANCA ${mes} - ${nome} ${assinatura}`.slice(0, 200);
         const poll = new Poll(titulo, opcoes, { allowMultipleAnswers: false });
         let pollMessage = null;
         try {
@@ -1159,6 +1323,9 @@ class ColetaCopaBot {
 
     _pollOptionLabels(record) {
         if (!record) return [];
+        if (Array.isArray(record.pollOptions) && record.pollOptions.length) {
+            return record.pollOptions.map(option => (typeof option === 'string' ? option : option?.name));
+        }
         if (record.kind === 'charge_value') return this._montarOpcoesCobranca();
         if (record.kind === 'payment_confirmed') return ['Sim, já paguei', 'Ainda não paguei'];
         if (record.kind === 'payment_amount') return this._montarOpcoesValorPago(record.amount);

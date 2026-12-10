@@ -104,6 +104,20 @@ async function syncPolls() {
     return { ok: true, ...result };
 }
 
+async function recoverPolls(month) {
+    console.log('[BOT_SERVICE] recoverPolls mes:', month);
+    const { bot } = await getConfiguredBot();
+    ensureBotReady(bot);
+    const result = await bot.recuperarEnquetesEnviadas({ monthYear: month });
+    console.log('[BOT_SERVICE] recoverPolls:', JSON.stringify({
+        checked: result.checked,
+        recovered: result.recovered,
+        processed: result.processed,
+        errors: result.errors.length
+    }));
+    return { ok: true, ...result };
+}
+
 async function startCampaign() {
     console.log('[BOT_SERVICE] startCampaign');
     const { bot } = await getConfiguredBot();
@@ -156,5 +170,6 @@ module.exports = {
     startCampaign,
     sendReport,
     syncPolls,
+    recoverPolls,
     clearSession
 };
