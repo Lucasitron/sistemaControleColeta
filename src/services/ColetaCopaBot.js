@@ -950,11 +950,11 @@ class ColetaCopaBot {
     }
 
     /**
-     * Recupera enquetes ja enviadas antes do rastreamento funcionar.
+     * Recupera enquetes antigas (enviadas antes da assinatura #coleta).
      * Para cada participante, le a conversa privada, localiza a ultima
-     * enquete enviada pelo bot, registra o ID em `poll_tracking` e processa
-     * o voto mais recente. Enquetes antigas sem assinatura tambem sao aceitas
-     * (o titulo "COBRANCA ..." e reconhecido).
+     * enquete de cobranca enviada pelo bot, registra o ID em `poll_tracking`
+     * e lanca o valor ja marcado como pago, sem enviar mensagens e sem abrir
+     * o fluxo de confirmacao. Enquetes novas (com assinatura) nao sao tocadas.
      */
     async recuperarEnquetesEnviadas({ monthYear } = {}) {
         if (!this.isReady) {
@@ -981,9 +981,11 @@ class ColetaCopaBot {
                 const fetched = await chat.fetchMessages({ limit: 60 });
                 const polls = fetched
                     .filter(message => message && message.type === 'poll_creation' && message.fromMe)
+                    .filter(message => !/#coleta-\d{4}-\d{2}/i.test(this._pollTitleOf(message)))
+                    .filter(message => this._pollKindFromTitle(this._pollTitleOf(message)) === 'charge_value')
                     .sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0));
                 if (!polls.length) {
-                    details.push({ participant: participant.name, status: 'sem_enquete' });
+                    details.push({ participant: participant.name, status: 'sem_enquete_antiga' });
                     await new Promise(resolve => setTimeout(resolve, 300));
                     continue;
                 }
@@ -1059,13 +1061,14 @@ class ColetaCopaBot {
                     continue;
                 }
 
-                await this._processPollVote(record, options);
+                const applied = await this._registrarVotoRecuperado(record, options[0], vote);
                 processed++;
                 details.push({
                     participant: participant.name,
-                    status: 'processado',
+                    status: applied.status,
                     poll: title,
-                    option: options[0]
+                    option: options[0],
+                    amount: applied.amount
                 });
             } catch (error) {
                 errors.push({ participant: participant.name, error: error?.message || String(error) });
@@ -1076,6 +1079,137 @@ class ColetaCopaBot {
 
         this.log(`Recuperacao de enquetes: ${checked} conversa(s) lida(s), ${recovered} enquete(s) rastreada(s), ${processed} voto(s) processado(s).`);
         return { checked, recovered, processed, details, errors };
+    }
+
+    /**
+     * Para enquetes antigas, registra apenas o valor ja marcado: lanca como
+     * pago (ou justificado) sem enviar mensagens e sem abrir o fluxo de
+     * confirmacao. Opcoes sem valor numerico ficam aguardando conferencia.
+     */
+    async _registrarVotoRecuperado(record, option, vote) {
+        const participant = record.participantId
+            ? await db.getParticipant(record.participantId)
+            : (record.participantNumber ? await db.findParticipantByWhatsapp(record.participantNumber) : null);
+        const normalized = commandService.normalize(option);
+        const monthYear = record.monthYear;
+        const selected = String(option || '').trim();
+
+        if (normalized.includes('justificar')) {
+            await db.updatePollTracking(record.id, {
+                status: 'completed',
+                selected_option: selected
+            });
+            if (participant) {
+                await db.upsertMonthlyStatus({
+                    participantId: participant.id,
+                    monthYear,
+                    status: 'justified',
+                    amountPaid: 0,
+                    amountExpected: Number(participant.amountDue || 0),
+                    justificationReason: 'Justificativa marcada na enquete (motivo nao informado)',
+                    note: 'Recuperado da enquete antiga',
+                    source: 'whatsapp_enquete',
+                    confirmedAt: new Date().toISOString()
+                });
+            }
+            return { status: 'justificado', amount: 0 };
+        }
+
+        const amount = commandService.parseAmount(selected);
+        if (!amount || amount <= 0) {
+            await db.updatePollTracking(record.id, {
+                status: 'answered',
+                selected_option: selected
+            });
+            if (participant) {
+                await db.upsertMonthlyStatus({
+                    participantId: participant.id,
+                    monthYear,
+                    status: 'awaiting_confirmation',
+                    amountPaid: 0,
+                    amountExpected: 0,
+                    note: selected || 'Opcao sem valor recuperada da enquete',
+                    source: 'whatsapp_enquete',
+                    confirmedAt: null
+                });
+            }
+            return { status: 'sem_valor', amount: 0 };
+        }
+
+        if (!participant) {
+            await db.updatePollTracking(record.id, {
+                status: 'answered',
+                selected_option: selected,
+                amount
+            });
+            return { status: 'sem_participante', amount };
+        }
+
+        const current = await db.getMonthlyStatus(participant.id, monthYear);
+        if (current?.status === 'paid') {
+            await db.updatePollTracking(record.id, {
+                status: 'completed',
+                selected_option: selected
+            });
+            return { status: 'ja_pago', amount };
+        }
+
+        const reference = `recover:${participant.id}:${monthYear}`;
+        const paidAt = this._dataPagamentoRecuperado(record, vote);
+        const existing = await db.getPaymentByReference(reference);
+        if (existing) {
+            if (Number(existing.amount) !== Number(amount)) {
+                await db.updatePayment(existing.id, {
+                    participantId: participant.id,
+                    participantName: participant.name,
+                    amount,
+                    paidAt,
+                    source: 'whatsapp_enquete',
+                    reference
+                });
+            }
+        } else {
+            await db.createPayment({
+                participantId: participant.id,
+                participantName: participant.name,
+                amount,
+                paidAt,
+                source: 'whatsapp_enquete',
+                reference
+            });
+        }
+
+        await db.upsertMonthlyStatus({
+            participantId: participant.id,
+            monthYear,
+            status: 'paid',
+            amountPaid: amount,
+            amountExpected: amount,
+            note: 'Valor recuperado da enquete antiga',
+            source: 'whatsapp_enquete',
+            confirmedAt: new Date().toISOString()
+        });
+        await db.updatePollTracking(record.id, {
+            status: 'completed',
+            selected_option: selected,
+            amount
+        });
+        return { status: 'pago', amount };
+    }
+
+    _dataPagamentoRecuperado(record, vote) {
+        const timestamp = Number(vote?.interractedAtTs || 0);
+        if (timestamp > 0) {
+            const date = new Date(timestamp);
+            if (!Number.isNaN(date.getTime()) && date.toISOString().slice(0, 7) === record.monthYear) {
+                return date.toISOString();
+            }
+        }
+        const now = new Date();
+        if (record.monthYear === now.toISOString().slice(0, 7)) {
+            return now.toISOString();
+        }
+        return `${record.monthYear}-15T12:00:00.000Z`;
     }
 
     _privateChatId(record) {

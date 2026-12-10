@@ -949,8 +949,12 @@ class Database {
         // enquete sao preservados de proposito.
         if (data.status === 'pending') {
             await this.run(
-                'DELETE FROM payments WHERE participant_id = ? AND reference = ?',
-                [participantId, `manual-status:${participantId}:${monthYear}`]
+                'DELETE FROM payments WHERE participant_id = ? AND reference IN (?, ?)',
+                [
+                    participantId,
+                    `manual-status:${participantId}:${monthYear}`,
+                    `recover:${participantId}:${monthYear}`
+                ]
             );
             await this.removeJustification(participantId, monthYear);
             return await this.upsertMonthlyStatus({

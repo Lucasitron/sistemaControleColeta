@@ -1105,7 +1105,10 @@ document.querySelector('#btnRecoverPolls').addEventListener('click', async (e) =
             });
             const falhas = Array.isArray(res.errors) ? res.errors.length : 0;
             console.log('[Recuperar enquetes]', res);
-            showToast(`Conversas lidas: ${res.checked || 0}. Enquetes rastreadas: ${res.recovered || 0}. Votos processados: ${res.processed || 0}.${falhas ? ` Falhas: ${falhas} (veja os logs do bot).` : ''}`);
+            const pagos = Array.isArray(res.details)
+                ? res.details.filter(item => item.status === 'pago').length
+                : 0;
+            showToast(`Conversas lidas: ${res.checked || 0}. Valores lançados como pago: ${pagos}. Outras opções registradas: ${Math.max(0, (res.processed || 0) - pagos)}.${falhas ? ` Falhas: ${falhas} (veja os logs do bot).` : ''}`);
             refreshDashboard();
         });
     } catch(err) {
