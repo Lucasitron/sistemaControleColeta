@@ -1086,7 +1086,9 @@ document.querySelector('#btnSyncPolls').addEventListener('click', async (e) => {
     try {
         await withLoading(e.currentTarget, 'Sincronizando...', async () => {
             const res = await api('/api/bot/sync-polls', { method: 'POST' });
-            showToast(`Enquetes verificadas: ${res.checked || 0}. Processadas: ${res.processed || 0}.`);
+            const falhas = Array.isArray(res.errors) ? res.errors.length : 0;
+            console.log('[Sync enquetes]', res);
+            showToast(`Enquetes verificadas: ${res.checked || 0}. Processadas: ${res.processed || 0}.${falhas ? ` Falhas: ${falhas} (veja os logs do bot).` : ''}`);
             refreshDashboard();
         });
     } catch(err) {

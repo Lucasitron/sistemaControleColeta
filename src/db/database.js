@@ -12,6 +12,15 @@ function ensureDataDir() {
     }
 }
 
+// O WhatsApp pode devolver o ID da enquete com um sufixo de LID
+// (`..._123@lid`) no evento de voto, enquanto o ID salvo no envio nao tem
+// esse sufixo. Normalizamos para conseguir correlacionar os dois.
+function normalizePollMessageId(value) {
+    return String(value || '')
+        .trim()
+        .replace(/_\d+@lid$/i, '');
+}
+
 class Database {
     constructor() {
         ensureDataDir();
@@ -1282,8 +1291,7 @@ class Database {
     }
 
     async getPollTrackingByMessageId(messageId) {
-        const row = await this.get(
-            `SELECT id,
+        const select = `SELECT id,
                     message_id AS messageId,
                     chat_id AS chatId,
                     participant_id AS participantId,
@@ -1297,11 +1305,26 @@ class Database {
                     note,
                     created_at AS createdAt,
                     updated_at AS updatedAt
-             FROM poll_tracking
+             FROM poll_tracking`;
+        const row = await this.get(
+            `${select}
              WHERE message_id = ?`,
             [messageId]
         );
-        return this.mapPollTrackingRow(row);
+        if (row) return this.mapPollTrackingRow(row);
+
+        // Fallback: correlaciona ignorando sufixo de LID que o WhatsApp pode
+        // acrescentar ao ID da mensagem no evento de voto.
+        const target = normalizePollMessageId(messageId);
+        if (!target) return null;
+        const candidates = await this.all(
+            `${select}
+             WHERE message_id IS NOT NULL
+             ORDER BY id DESC
+             LIMIT 300`
+        );
+        const match = candidates.find(item => normalizePollMessageId(item.messageId) === target);
+        return this.mapPollTrackingRow(match || null);
     }
 
     async getPollsByFlow(flowKey) {
@@ -1367,7 +1390,7 @@ class Database {
                     created_at AS createdAt,
                     updated_at AS updatedAt
              FROM poll_tracking
-             WHERE created_at >= ?
+             WHERE created_at >= datetime(?)
                AND status NOT IN ('completed', 'cancelled')
              ORDER BY id ASC`,
             [since]

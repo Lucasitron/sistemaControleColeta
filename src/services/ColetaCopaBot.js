@@ -35,6 +35,7 @@ class ColetaCopaBot {
         this._processedMessageIds = new Set();
         this._pollSyncTimer = null;
         this._pollSyncRunning = false;
+        this._pollRawUnavailableLogged = false;
 
         console.log(`[BOT] Criando client com headless=${this.headless}`);
         this._createClient();
@@ -912,13 +913,39 @@ class ColetaCopaBot {
         return null;
     }
 
-    _resolverOpcoesDoVoto(vote) {
+    _resolverOpcoesDoVoto(vote, record = null) {
         const pollOptions = vote?.parentMessage?.pollOptions || [];
+        const labels = record ? this._pollOptionLabels(record) : [];
         return (vote?.selectedOptions || []).map(option => {
             if (option.name) return option.name;
-            const found = pollOptions.find(item => item.localId === option.localId);
-            return found ? found.name : `Opção ${Number(option.localId) + 1}`;
+            const found = pollOptions.find(item => String(item.localId) === String(option.localId));
+            if (found?.name) return found.name;
+            if (labels[option.localId] !== undefined) return labels[option.localId];
+            return `Opção ${Number(option.localId) + 1}`;
         });
+    }
+
+    /**
+     * Envia a chave PIX e o codigo copia e cola em mensagens separadas da
+     * cobranca, para facilitar copiar cada informacao no WhatsApp.
+     */
+    async _enviarChavesPix(chatId) {
+        const chave = String(this.config?.pix?.chave || '').trim();
+        const copiaCola = String(this.config?.pix?.copiaCola || '').trim();
+        if (!chave && !copiaCola) return;
+
+        try {
+            if (chave) {
+                await this._send(chatId, `*PAGAMENTO VIA PIX*\n\n*Chave PIX:*\n${chave}`);
+                await new Promise(resolve => setTimeout(resolve, 1000));
+            }
+            if (copiaCola) {
+                await this._send(chatId, `*PIX copia e cola:*\n${copiaCola}`);
+                await new Promise(resolve => setTimeout(resolve, 1000));
+            }
+        } catch (error) {
+            this.log(`Falha ao enviar as chaves PIX para ${chatId}: ${error.message}`, 'warn');
+        }
     }
 
     /**
@@ -938,14 +965,11 @@ class ColetaCopaBot {
         const valor = Number(amountDue || 0);
         const valorTexto = valor > 0 ? this.formatarValor(valor) : 'sua contribuicao pendente';
         const mes = monthLabel || monthYear || new Date().toISOString().slice(0, 7);
-        const textoBase = message || `Ola, ${nome}! Passando para lembrar da contribuicao da coleta FabLab deste mes (${mes}).\n\nValor de referencia: ${valorTexto}.\n\nDepois de pagar, marque na enquete abaixo o valor que voce contribuiu. Se contribuiu com insumos ou valor diferente, escolha "Outro valor / insumos". Se nao puder contribuir este mes, escolha "Justificar ausencia" e informe o motivo.`;
-        const temPix = textoBase.toLowerCase().includes('pix');
-        const texto = temPix
-            ? textoBase
-            : `${textoBase}\n\nPIX: ${this.config.pix.chave}\n${this.config.pix.copiaCola || ''}`.trim();
+        const texto = message || `Ola, ${nome}! Passando para lembrar da contribuicao da coleta FabLab deste mes (${mes}).\n\nValor de referencia: ${valorTexto}.\n\nDepois de pagar, marque na enquete abaixo o valor que voce contribuiu. Se contribuiu com insumos ou valor diferente, escolha "Outro valor / insumos". Se nao puder contribuir este mes, escolha "Justificar ausencia" e informe o motivo.`;
 
         console.log(`[BOT] Enviando mensagem para ${destino}...`);
         await this._send(destino, texto);
+        await this._enviarChavesPix(destino);
 
         let participant = null;
         if (participantId) {
@@ -999,6 +1023,8 @@ class ColetaCopaBot {
                 flowKey,
                 status: 'open'
             });
+        } else {
+            this.log(`Enquete enviada para ${nome}, mas sem ID de mensagem; nao sera possivel ler o voto automaticamente.`, 'warn');
         }
         console.log('[BOT] Mensagem e enquete enviadas');
     }
@@ -1043,13 +1069,113 @@ class ColetaCopaBot {
     }
 
     async _onVoteUpdate(vote) {
-        const messageId = vote?.parentMessage?.id?._serialized;
-        if (!messageId) return;
+        const parentKey = vote?.parentMsgKey;
+        const fallbackKey = typeof parentKey === 'string'
+            ? parentKey
+            : (parentKey?._serialized || parentKey?.id || null);
+        const messageId = vote?.parentMessage?.id?._serialized || fallbackKey;
+        if (!messageId) {
+            this.log('Voto recebido sem ID da enquete; ignorado.', 'warn');
+            return;
+        }
         const record = await db.getPollTrackingByMessageId(messageId);
-        if (!record) return;
-        const options = this._resolverOpcoesDoVoto(vote);
+        if (!record) {
+            this.log(`Voto recebido para enquete nao rastreada: ${messageId}`, 'warn');
+            return;
+        }
+        const options = this._resolverOpcoesDoVoto(vote, record);
         if (!options.length) return;
+        this.log(`Voto recebido na enquete ${record.id} (${record.kind}): ${options.join(', ')}`);
         await this._processPollVote(record, options);
+    }
+
+    _voterDigits(vote) {
+        const voter = vote?.voter;
+        if (!voter) return '';
+        if (typeof voter === 'string') return voter.replace(/\D/g, '');
+        const serialized = voter._serialized || voter.id?._serialized || voter.user || '';
+        return String(serialized).replace(/\D/g, '');
+    }
+
+    _pollOptionLabels(record) {
+        if (!record) return [];
+        if (record.kind === 'charge_value') return this._montarOpcoesCobranca();
+        if (record.kind === 'payment_confirmed') return ['Sim, já paguei', 'Ainda não paguei'];
+        if (record.kind === 'payment_amount') return this._montarOpcoesValorPago(record.amount);
+        return [];
+    }
+
+    /**
+     * Le os votos de uma enquete. Tenta primeiro a API oficial da biblioteca
+     * e, se ela falhar ou vier vazia, consulta diretamente a tabela de votos
+     * do WhatsApp dentro da pagina.
+     */
+    async _getPollVotes(record) {
+        const messageId = record?.messageId;
+        if (!messageId) return [];
+
+        try {
+            const votes = await this.client.getPollVotes(messageId);
+            if (votes && votes.length) return votes;
+        } catch (error) {
+            this.log(`getPollVotes falhou para a enquete ${record.id}: ${error?.message || error}`, 'warn');
+        }
+
+        return await this._getPollVotesRaw(record);
+    }
+
+    async _getPollVotesRaw(record) {
+        if (!this.client?.pupPage) return [];
+        let raw = null;
+        try {
+            raw = await this.client.pupPage.evaluate(async (messageId) => {
+                try {
+                    const MsgKey = window.require('WAWebMsgKey');
+                    const msgKey = MsgKey.fromString(messageId);
+                    if (!msgKey || typeof msgKey.toString !== 'function') return null;
+
+                    const candidates = ['WAWebPollsVotesSchema', 'WAWebPollVotesSchema'];
+                    for (const name of candidates) {
+                        try {
+                            const mod = window.require(name);
+                            const table = typeof mod?.getTable === 'function' ? mod.getTable() : mod;
+                            if (!table || typeof table.equals !== 'function') continue;
+                            const rows = await table.equals(['parentMsgKey'], msgKey.toString());
+                            return rows.map(row => ({
+                                voter: row.sender?._serialized || row.sender?.toString?.() || '',
+                                selectedOptionLocalIds: Array.from(new Uint8Array(row.selectedOptionLocalIds || []))
+                            }));
+                        } catch (_) {
+                            // Tenta o proximo nome de modulo.
+                        }
+                    }
+                    return null;
+                } catch (_) {
+                    return null;
+                }
+            }, messageId);
+        } catch (error) {
+            this.log(`Fallback de leitura da enquete ${record.id} falhou: ${error?.message || error}`, 'warn');
+            return [];
+        }
+
+        if (!Array.isArray(raw)) {
+            if (!this._pollRawUnavailableLogged) {
+                this._pollRawUnavailableLogged = true;
+                this.log('A API oficial nao retornou votos e a tabela interna de votos do WhatsApp nao esta disponivel nesta versao. Se as pessoas votaram, reinicie a sessao do WhatsApp (logout/login) para restabelecer a leitura.', 'warn');
+            }
+            return [];
+        }
+        if (!raw.length) return [];
+
+        const labels = this._pollOptionLabels(record);
+        return raw.map(row => ({
+            voter: row.voter,
+            selectedOptions: (row.selectedOptionLocalIds || []).map(localId => ({
+                localId,
+                name: labels[localId]
+            }))
+        }));
     }
 
     async _processPollVote(record, optionNames) {
@@ -1446,36 +1572,77 @@ class ColetaCopaBot {
      */
     async syncOpenPolls() {
         if (!this.isReady || this._pollSyncRunning) {
-            return { checked: 0, processed: 0 };
+            return { checked: 0, processed: 0, polls: [], errors: [] };
         }
         this._pollSyncRunning = true;
         let processed = 0;
+        const details = [];
+        const errors = [];
+        let rows = [];
         try {
-            const rows = await db.getOpenPolls(30);
+            rows = await db.getOpenPolls(30);
             for (const row of rows) {
-                if (!row.messageId) continue;
+                if (!row.messageId || String(row.messageId).startsWith('manual:')) continue;
                 try {
-                    const votes = await this.client.getPollVotes(row.messageId);
-                    if (!votes.length) continue;
+                    const votes = await this._getPollVotes(row);
+                    if (!votes.length) {
+                        details.push({
+                            id: row.id,
+                            kind: row.kind,
+                            status: row.status,
+                            messageId: row.messageId,
+                            votes: 0
+                        });
+                        continue;
+                    }
+
                     const voterNumber = String(row.participantNumber || '').replace(/\D/g, '');
-                    const vote = votes.slice().reverse().find(v => {
-                        const digits = String(v.voter || '').replace(/\D/g, '');
-                        return voterNumber && digits && (digits.endsWith(voterNumber) || voterNumber.endsWith(digits));
-                    }) || votes[votes.length - 1];
-                    const options = this._resolverOpcoesDoVoto(vote);
-                    if (!options.length) continue;
+                    const reversed = votes.slice().reverse();
+                    const chosen = (voterNumber && reversed.find(v => {
+                        const digits = this._voterDigits(v);
+                        return digits && (digits.endsWith(voterNumber) || voterNumber.endsWith(digits));
+                    })) || reversed[0];
+
+                    const options = this._resolverOpcoesDoVoto(chosen, row);
+                    if (!options.length) {
+                        details.push({
+                            id: row.id,
+                            kind: row.kind,
+                            status: row.status,
+                            messageId: row.messageId,
+                            votes: votes.length,
+                            options: []
+                        });
+                        continue;
+                    }
+
                     const fresh = await db.getPollTracking(row.id);
                     await this._processPollVote(fresh, options);
                     processed++;
+                    details.push({
+                        id: row.id,
+                        kind: row.kind,
+                        status: fresh?.status,
+                        messageId: row.messageId,
+                        votes: votes.length,
+                        option: options[0]
+                    });
                 } catch (error) {
+                    const message = error?.message || String(error);
+                    errors.push({
+                        id: row.id,
+                        kind: row.kind,
+                        messageId: row.messageId,
+                        error: message
+                    });
                     // Enquetes antigas podem nao existir mais no WhatsApp.
-                    this.log(`Nao foi possivel ler a enquete ${row.id}: ${error.message}`, 'warn');
+                    this.log(`Nao foi possivel ler a enquete ${row.id} (${row.kind}, msg ${row.messageId}): ${message}`, 'warn');
                 }
             }
             if (processed > 0) {
                 this.log(`${processed} enquete(s) sincronizada(s) pelo WhatsApp.`);
             }
-            return { checked: rows.length, processed };
+            return { checked: rows.length, processed, polls: details, errors };
         } finally {
             this._pollSyncRunning = false;
         }
