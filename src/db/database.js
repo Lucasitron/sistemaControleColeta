@@ -1352,7 +1352,7 @@ class Database {
     }
 
     async updatePollTracking(id, data) {
-        const allowed = ['status', 'selected_option', 'amount', 'note', 'chat_id'];
+        const allowed = ['status', 'selected_option', 'amount', 'note', 'chat_id', 'message_id'];
         const sets = [];
         const params = [];
         for (const key of allowed) {

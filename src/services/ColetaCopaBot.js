@@ -219,9 +219,25 @@ class ColetaCopaBot {
         }, 10 * 1000);
     }
 
+    /**
+     * Extrai o ID serializado de uma mensagem/chave. O WhatsApp Web trocou
+     * `id._serialized` por `id.$1` em 2026-07; aceitamos os dois formatos para
+     * nao perder o rastreamento das enquetes.
+     */
+    _messageId(value) {
+        if (!value) return null;
+        if (typeof value === 'string') return value.trim() || null;
+        return value._serialized
+            || value.$1
+            || value.id?._serialized
+            || value.id?.$1
+            || (typeof value.id === 'string' ? value.id : null)
+            || null;
+    }
+
     async _send(chatId, content, options = {}) {
         const message = await this.client.sendMessage(chatId, content, options);
-        const messageId = message?.id?._serialized;
+        const messageId = this._messageId(message);
         if (messageId) {
             this._outgoingMessageIds.add(messageId);
             if (this._outgoingMessageIds.size > 500) {
@@ -1010,22 +1026,23 @@ class ColetaCopaBot {
             return;
         }
 
-        const messageId = pollMessage?.id?._serialized;
-        if (messageId) {
-            const flowKey = `charge:${participant ? participant.id : destino}:${monthYear || new Date().toISOString().slice(0, 7)}:${Date.now()}`;
-            await db.createPollTracking({
-                messageId,
-                chatId: destino,
-                participantId: participant ? participant.id : null,
-                participantNumber: String(number).replace(/\D/g, ''),
-                monthYear: monthYear || new Date().toISOString().slice(0, 7),
-                kind: 'charge_value',
-                flowKey,
-                status: 'open'
-            });
-        } else {
-            this.log(`Enquete enviada para ${nome}, mas sem ID de mensagem; nao sera possivel ler o voto automaticamente.`, 'warn');
+        const messageId = this._messageId(pollMessage);
+        const flowKey = `charge:${participant ? participant.id : destino}:${monthYear || new Date().toISOString().slice(0, 7)}:${Date.now()}`;
+        if (!messageId) {
+            this.log(`Enquete enviada para ${nome}, mas sem ID de mensagem; o voto sera correlacionado pelo numero do participante.`, 'warn');
         }
+        await db.createPollTracking({
+            // Sem ID, usamos um marcador local: a sincronizacao ignora o ID,
+            // mas o voto recebido ainda pode ser ligado pelo numero/chat.
+            messageId: messageId || `manual:${destino}:${Date.now()}`,
+            chatId: destino,
+            participantId: participant ? participant.id : null,
+            participantNumber: String(number).replace(/\D/g, ''),
+            monthYear: monthYear || new Date().toISOString().slice(0, 7),
+            kind: 'charge_value',
+            flowKey,
+            status: 'open'
+        });
         console.log('[BOT] Mensagem e enquete enviadas');
     }
 
@@ -1069,18 +1086,24 @@ class ColetaCopaBot {
     }
 
     async _onVoteUpdate(vote) {
-        const parentKey = vote?.parentMsgKey;
-        const fallbackKey = typeof parentKey === 'string'
-            ? parentKey
-            : (parentKey?._serialized || parentKey?.id || null);
-        const messageId = vote?.parentMessage?.id?._serialized || fallbackKey;
-        if (!messageId) {
-            this.log('Voto recebido sem ID da enquete; ignorado.', 'warn');
-            return;
-        }
-        const record = await db.getPollTrackingByMessageId(messageId);
+        const messageId = this._messageId(vote?.parentMessage) || this._messageId(vote?.parentMsgKey);
+        let record = messageId ? await db.getPollTrackingByMessageId(messageId) : null;
         if (!record) {
-            this.log(`Voto recebido para enquete nao rastreada: ${messageId}`, 'warn');
+            record = await this._findOpenPollForVote(vote);
+            if (record) {
+                this.log(`Voto correlacionado por participante com a enquete ${record.id} (${record.kind}).`, 'warn');
+                if (messageId && String(record.messageId || '').startsWith('manual:')) {
+                    try {
+                        await db.updatePollTracking(record.id, { message_id: messageId });
+                        record.messageId = messageId;
+                    } catch (_) {
+                        // Apenas otimizacao para os proximos votos.
+                    }
+                }
+            }
+        }
+        if (!record) {
+            this.log(`Voto recebido para enquete nao rastreada${messageId ? `: ${messageId}` : ' (sem ID)'}.`, 'warn');
             return;
         }
         const options = this._resolverOpcoesDoVoto(vote, record);
@@ -1089,11 +1112,48 @@ class ColetaCopaBot {
         await this._processPollVote(record, options);
     }
 
+    /**
+     * Quando o ID da enquete nao permite correlacao (WhatsApp trocou o formato
+     * do ID ou nao devolveu o ID no envio), localiza a enquete aberta pelo
+     * numero de quem votou e pelo tipo de opcao escolhida.
+     */
+    async _findOpenPollForVote(vote) {
+        const digits = this._voterDigits(vote);
+        if (!digits) return null;
+        const rows = await db.getOpenPolls(30);
+        const candidates = rows.filter(row => {
+            if (row.status !== 'open') return false;
+            const number = String(row.participantNumber || '').replace(/\D/g, '');
+            if (!number) return false;
+            return number.endsWith(digits) || digits.endsWith(number);
+        });
+        if (!candidates.length) return null;
+
+        const options = this._resolverOpcoesDoVoto(vote, null)
+            .map(option => commandService.normalize(option))
+            .join(' ');
+        let preferred = ['charge_value', 'payment_amount'];
+        if (/paguei/.test(options)) {
+            preferred = ['payment_confirmed'];
+        } else if (/insumo|outro/.test(options)) {
+            preferred = ['payment_amount', 'charge_value'];
+        }
+
+        for (const kind of preferred) {
+            const matches = candidates.filter(row => row.kind === kind);
+            if (matches.length) {
+                // A enquete mais recente e a do fluxo atual.
+                return matches.sort((a, b) => b.id - a.id)[0];
+            }
+        }
+        return null;
+    }
+
     _voterDigits(vote) {
         const voter = vote?.voter;
         if (!voter) return '';
         if (typeof voter === 'string') return voter.replace(/\D/g, '');
-        const serialized = voter._serialized || voter.id?._serialized || voter.user || '';
+        const serialized = voter._serialized || voter.$1 || voter.id?._serialized || voter.id?.$1 || voter.user || '';
         return String(serialized).replace(/\D/g, '');
     }
 
@@ -1290,19 +1350,18 @@ class ColetaCopaBot {
         const confirmPoll = new Poll(`Pagamento realizado? - ${monthYear}`, confirmOptions, { allowMultipleAnswers: false });
         try {
             const confirmMessage = await this._send(chatId, confirmPoll);
-            if (confirmMessage?.id?._serialized) {
-                await db.createPollTracking({
-                    messageId: confirmMessage.id._serialized,
-                    chatId,
-                    participantId: record.participantId,
-                    participantNumber: record.participantNumber,
-                    monthYear,
-                    kind: 'payment_confirmed',
-                    flowKey,
-                    status: 'open',
-                    amount: valor
-                });
-            }
+            const confirmMessageId = this._messageId(confirmMessage);
+            await db.createPollTracking({
+                messageId: confirmMessageId || `manual:${chatId}:confirm:${Date.now()}`,
+                chatId,
+                participantId: record.participantId,
+                participantNumber: record.participantNumber,
+                monthYear,
+                kind: 'payment_confirmed',
+                flowKey,
+                status: 'open',
+                amount: valor
+            });
         } catch (error) {
             this.log(`Falha ao enviar enquete de confirmacao para ${participant?.name || chatId}: ${error.message}`, 'warn');
         }
@@ -1313,20 +1372,19 @@ class ColetaCopaBot {
         const amountPoll = new Poll(`Qual valor voce pagou? - ${monthYear}`, amountOptions, { allowMultipleAnswers: false });
         try {
             const amountMessage = await this._send(chatId, amountPoll);
-            if (amountMessage?.id?._serialized) {
-                await db.createPollTracking({
-                    messageId: amountMessage.id._serialized,
-                    chatId,
-                    participantId: record.participantId,
-                    participantNumber: record.participantNumber,
-                    monthYear,
-                    kind: 'payment_amount',
-                    flowKey,
-                    status: 'open',
-                    amount: valor,
-                    note: note || null
-                });
-            }
+            const amountMessageId = this._messageId(amountMessage);
+            await db.createPollTracking({
+                messageId: amountMessageId || `manual:${chatId}:amount:${Date.now()}`,
+                chatId,
+                participantId: record.participantId,
+                participantNumber: record.participantNumber,
+                monthYear,
+                kind: 'payment_amount',
+                flowKey,
+                status: 'open',
+                amount: valor,
+                note: note || null
+            });
         } catch (error) {
             this.log(`Falha ao enviar enquete de valor pago para ${participant?.name || chatId}: ${error.message}`, 'warn');
         }
@@ -1539,7 +1597,7 @@ class ColetaCopaBot {
         if (!message || !message.fromMe) return;
         if (!this._isSelfChat(message)) return;
 
-        const messageId = message.id?._serialized;
+        const messageId = this._messageId(message);
         if (messageId && this._outgoingMessageIds.has(messageId)) return;
         if (messageId && this._processedMessageIds.has(messageId)) return;
 
