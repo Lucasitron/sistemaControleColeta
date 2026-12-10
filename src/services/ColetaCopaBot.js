@@ -950,11 +950,11 @@ class ColetaCopaBot {
     }
 
     /**
-     * Recupera enquetes antigas (enviadas antes da assinatura #coleta).
-     * Para cada participante, le a conversa privada, localiza a ultima
-     * enquete de cobranca enviada pelo bot, registra o ID em `poll_tracking`
-     * e lanca o valor ja marcado como pago, sem enviar mensagens e sem abrir
-     * o fluxo de confirmacao. Enquetes novas (com assinatura) nao sao tocadas.
+     * Recupera os votos das enquetes de cobranca direto do WhatsApp.
+     * Para cada participante, le a conversa privada, localiza a enquete de
+     * cobranca mais recente ainda aberta, registra o ID em `poll_tracking`,
+     * le o voto e lanca o valor ja marcado como pago. Nao envia mensagens e
+     * nao abre o fluxo de confirmacao. Enquetes ja processadas sao ignoradas.
      */
     async recuperarEnquetesEnviadas({ monthYear } = {}) {
         if (!this.isReady) {
@@ -981,11 +981,10 @@ class ColetaCopaBot {
                 const fetched = await chat.fetchMessages({ limit: 60 });
                 const polls = fetched
                     .filter(message => message && message.type === 'poll_creation' && message.fromMe)
-                    .filter(message => !/#coleta-\d{4}-\d{2}/i.test(this._pollTitleOf(message)))
                     .filter(message => this._pollKindFromTitle(this._pollTitleOf(message)) === 'charge_value')
                     .sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0));
                 if (!polls.length) {
-                    details.push({ participant: participant.name, status: 'sem_enquete_antiga' });
+                    details.push({ participant: participant.name, status: 'sem_enquete' });
                     await new Promise(resolve => setTimeout(resolve, 300));
                     continue;
                 }
@@ -993,9 +992,13 @@ class ColetaCopaBot {
                 let newest = null;
                 let selected = null;
                 let selectedVotes = [];
+                let openCount = 0;
                 for (const poll of polls) {
                     const messageId = this._messageId(poll);
                     if (!messageId) continue;
+                    const existing = await db.getPollTrackingByMessageId(messageId);
+                    if (existing && existing.status !== 'open') continue;
+                    openCount++;
                     if (!newest) newest = { poll, messageId };
                     const title = this._pollTitleOf(poll);
                     const probe = {
@@ -1015,7 +1018,7 @@ class ColetaCopaBot {
                 }
                 const target = selected || newest;
                 if (!target) {
-                    details.push({ participant: participant.name, status: 'sem_id' });
+                    details.push({ participant: participant.name, status: openCount ? 'sem_id' : 'ja_processado' });
                     continue;
                 }
 
@@ -1077,7 +1080,7 @@ class ColetaCopaBot {
             await new Promise(resolve => setTimeout(resolve, 400));
         }
 
-        this.log(`Recuperacao de enquetes: ${checked} conversa(s) lida(s), ${recovered} enquete(s) rastreada(s), ${processed} voto(s) processado(s).`);
+        this.log(`Recuperacao de enquetes: ${checked} conversa(s) lida(s), ${recovered} enquete(s) rastreada(s), ${processed} voto(s) recuperado(s).`);
         return { checked, recovered, processed, details, errors };
     }
 
